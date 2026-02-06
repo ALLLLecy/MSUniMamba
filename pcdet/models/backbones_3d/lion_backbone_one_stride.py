@@ -337,7 +337,7 @@ LinearOperatorMap = {
 class LIONLayer(nn.Module):
     def __init__(self, dim, nums, window_shape, group_size, direction, shift, operator=None, layer_id=0, n_layer=0):
         super(LIONLayer, self).__init__()
-
+        
         self.window_shape = window_shape
         self.group_size = group_size
         self.dim = dim

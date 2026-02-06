@@ -2,9 +2,8 @@ import copy
 from functools import partial
 import math
 import random
-from typing import Optional, Union, List
  
-from timm.models.layers import DropPath
+from easydict import EasyDict
 import torch
 import torch.nn as nn
 from torch import Tensor
@@ -15,7 +14,19 @@ import torch.utils.checkpoint as cp
 import torch_scatter
 from pcdet.models.backbones_3d.spconv_backbone import SparseBasicBlock
 from pcdet.models.model_utils.dw_spconv import SparseDwConv
+from pcdet.models.backbones_3d.lion_backbone_one_stride import LIONLayer
 
+_GLOBAL_LAYER_IDX = 0
+
+def reset_global_layer_id():
+    global _GLOBAL_LAYER_IDX
+    _GLOBAL_LAYER_IDX = 0
+
+def get_next_layer_id():
+    global _GLOBAL_LAYER_IDX
+    cur_id = _GLOBAL_LAYER_IDX
+    _GLOBAL_LAYER_IDX += 2
+    return cur_id
 
 def _init_weights(
     module,
@@ -208,6 +219,38 @@ class ConditionPositionEmbedding(nn.Module):
             
         return out
 
+
+class SparseWindowsLIONBlock(spconv.SparseModule):
+    def __init__(self, dim, window_shape, group_size, direction=['x', 'y'], shift=False, 
+                 operator_cfg=None, n_layer=0):
+        super().__init__()
+        layer_id = get_next_layer_id()
+        operator = EasyDict()
+        operator["CFG"] = operator_cfg
+        operator["NAME"] = "Mamba"
+        self.lion_layer = LIONLayer(
+            dim=dim,
+            nums=1,
+            window_shape=window_shape,
+            group_size=group_size,
+            direction=direction,
+            shift=shift,
+            operator=operator,
+            layer_id=layer_id,
+            n_layer=n_layer
+        )
+        self.pos_emb = PositionEmbeddingLearned(input_channel=3, num_pos_feats=dim, num_lvls=1, with_scale=False, with_fourier=False)
+
+    def forward(self, x):
+        coords = x.indices[:, 1:]  # [N, 3] or [N, 2]
+        sparse_shape = x.spatial_shape  # [D, H, W] or [H, W]
+
+        pos_embed = self.pos_emb.get_pos_embed(sparse_shape, coords, self.pos_emb.embedding_head)
+        x = replace_feature(x, x.features + pos_embed)
+
+        x = self.lion_layer(x)
+
+        return x
 
 
 class DWSparseMultiKernelBlock(spconv.SparseModule):
@@ -458,7 +501,7 @@ class SparseRefineBlock(spconv.SparseModule):
         x = replace_feature(x, self.act(identity.features + x.features))
         
         return x
-    
+
 
 class UpSampling(nn.Module):
     def __init__(self, dim):
@@ -473,19 +516,18 @@ class UpSampling(nn.Module):
 
         return up_x
 
+
 class MSB(nn.Module):
     def __init__(
             self,
             input_channel,
             num_lvls=3,
             operator=None,
-            layer_idx=0,
             with_cp=True
     ):
         super().__init__()
-
+        layer_id = get_next_layer_id()
         self.input_channel = input_channel
-        self.layer_idx = layer_idx
         self.num_lvls = num_lvls
 
         self.alternating = getattr(operator, "ALTERNATING", False)
@@ -504,7 +546,7 @@ class MSB(nn.Module):
 
         block_list = []
         for i in range(self.num_block):
-            operator_cfg["layer_id"] = i + layer_idx
+            operator_cfg["layer_id"] = i + layer_id
             block_list.append(MambaBlock(**operator_cfg))
 
         self.blocks = nn.ModuleList(block_list)
@@ -512,12 +554,12 @@ class MSB(nn.Module):
         # --- 配置 Tokens ---
         if self.num_lvls > 1 and self.with_sep:
             # Token shape: [Num_Blocks, Num_Intervals, Sep_Len, Dim]
-            self.tokens = nn.Parameter(torch.randn(self.num_block), self.num_lvls - 1, self.sep_num, input_channel)
+            self.tokens = nn.Parameter(torch.randn(self.num_block, self.num_lvls - 1, self.sep_num, input_channel))
             nn.init.trunc_normal_(self.tokens, std=0.02)
         else:
             self.register_parameter("tokens", None)
 
-    def forward(self, xs, manager=None):
+    def forward(self, xs, manager=None, order="h"):
         """
         Args:
             xs: List[spconv.SparseConvTensor]
@@ -536,7 +578,7 @@ class MSB(nn.Module):
         
         # --- A. 计算标准索引 (Normal Mapping) ---
         # 无论是否开启交替模式，偶数层(0, 2...)总是需要标准顺序
-        indices_dict_normal = manager(coords_list, bs)
+        indices_dict_normal = manager(coords_list, bs, order=order)
 
         # --- B. 计算转置索引 (Transposed Mapping) ---
         # 仅当开启 alternating_order 时才计算，节省开销
@@ -549,7 +591,7 @@ class MSB(nn.Module):
                 coords_t[:, -1], coords_t[:, -2] = coords[:, -2], coords[:, -1]
                 coords_list_trans.append(coords_t)
             
-            indices_dict_trans = manager(coords_list_trans, bs)
+            indices_dict_trans = manager(coords_list_trans, bs, order=order)
 
         # 2. 逐个 Block 处理
         for block_idx, block in enumerate(self.blocks):
@@ -644,14 +686,15 @@ class MSB(nn.Module):
                 xs[lvl] = xs[lvl].replace_feature(output_buffer[lvl])
 
         return xs
-    
+
+
 class MSUniLayer(nn.Module):
     def __init__(self, input_channel, num_levels, num_blocks, 
                  encoder_type, decoder_type, mixer,
                  encoder_kernel=[[3,3,3], [3,3,3], [3,3,3]], encoder_dilation=[[1,1,1], [3,3,3], [5,5,5]],
-                 operator_cfg=None, n_layer=0, with_cp=True):
+                 window_shape=[13, 13, 32], group_size=4096, shift=False,
+                 order="h", operator_cfg=None, n_layer=0, with_cp=True):
         super().__init__()
-        self.n_layer = n_layer
         self.encoder = nn.ModuleList()
         self.downsampling = nn.ModuleList()
         for idx in range(num_levels):
@@ -662,10 +705,14 @@ class MSUniLayer(nn.Module):
 
             blocks = []
             for block in range(num_blocks):
+                use_shift = (block % 2 == 0) and shift
                 blocks.append(
                     self.build_encoder_block(
                         planes=input_channel, encoder_type=encoder_type, indice_key=f"{n_layer}_enc{idx}_block{block}", 
-                        kernel_size=encoder_kernel, dilation=encoder_dilation
+                        kernel_size=encoder_kernel, dilation=encoder_dilation,
+                        window_shape=window_shape, group_size=group_size, shift=use_shift,
+                        operator_cfg=operator_cfg,
+                        n_layer=n_layer
                     )
                 )
             self.encoder.append(spconv.SparseSequential(*blocks))
@@ -678,71 +725,22 @@ class MSUniLayer(nn.Module):
 
         self.mixer = None
         if mixer:
-            self.mixer = MSB(input_channel=input_channel, num_lvls=num_levels, operator=operator_cfg, layer_idx=n_layer, with_cp=with_cp)
-            self.pos_embed = ConditionPositionEmbedding(input_channel=input_channel, num_lvls=num_levels, with_scale=True, indice_key=f"{n_layer}_pos")
+            self.order = order
+            self.mixer = MSB(input_channel=input_channel, num_lvls=num_levels, operator=operator_cfg, with_cp=with_cp)
+            self.pos_embed = ConditionPositionEmbedding(input_channel=input_channel, num_lvls=num_levels, with_scale=False, indice_key=f"{n_layer}_pos")
             self.mixer.apply(partial(_init_weights, n_layer=operator_cfg.BLOCK_NUM, n_residuals_per_layer=1))
 
 
-    def show_features_map(self, sparse_tensor, title="Feature Map", save_dir="./features", index=0):
-        """
-        将 3D SparseConvTensor 转为 2D 特征图并可视化。
-        
-        Args:
-            sparse_tensor: spconv.SparseConvTensor 对象
-                        或包含 .features (N, C) 和 .indices (N, 4) 的对象
-            spatial_shape_2d: (H, W) 目标 2D 特征图的尺寸
-            title: 图像标题
-        """
-        import matplotlib.pyplot as plt
-        import os
-        import numpy as np
-        # 1. 获取数据
-        # 注意：spconv 的 indices 通常是 [batch_idx, z, y, x] 或 [batch_idx, x, y, z]
-        # 这里假设标准顺序 [batch_idx, z, y, x]
-        indices = sparse_tensor.indices  # shape: [N, 4]
-        features = sparse_tensor.features # shape: [N, C]
-        
-        H, W = sparse_tensor.spatial_shape[1:]
-        
-        # 2. 压缩通道 & 压缩 Z 轴逻辑
-        # 参考您的公式：feature_map = torch.abs(feature_map).sum(1)
-        # 这一步计算每个非空 voxel 的激活强度
-        voxel_intensity = torch.abs(features).sum(dim=1) # shape: [N]
-        
-        # 3. 提取 2D 坐标 (y, x)
-        # indices[:, 0] 是 batch_idx
-        # indices[:, 1] 是 z
-        # indices[:, 2] 是 y
-        # indices[:, 3] 是 x
-        ys = indices[:, 2].long()
-        xs = indices[:, 3].long()
-        
-        # 4. 创建 2D 画布并累加特征
-        # 这一步代替了 view(N, C*D, H, W) 和 sum 操作，直接在 2D 平面上累加
-        bev_map = torch.zeros((H, W), device=features.device)
-        
-        # 使用 index_put_ 进行累加 (accumulate=True)
-        # 如果多个 voxel 投影到同一个 (y, x)，它们的值会自动相加 -> 等同于 sum(dim=D)
-        bev_map.index_put_((ys, xs), voxel_intensity, accumulate=True)
-        
-        # 可选：归一化
-        bev_map = bev_map / features.shape[1]
-        
-        # 5. 可视化
-        plt.figure(figsize=(8, 6))
-        plt.imshow(bev_map.cpu().numpy(), cmap='jet', origin='lower') # origin='lower' 对应常规坐标系
-        plt.title(f"{title}_{index}")
-        plt.colorbar(label='Activation Intensity')
-        plt.axis('off') # 隐藏坐标轴
-        
-        os.makedirs(save_dir, exist_ok=True)
-        save_path = os.path.join(save_dir, f"heatmap_{index}.png")
-        plt.savefig(save_path, dpi=150, bbox_inches='tight')
-        plt.close()
-        print(f"Saved heatmap: {save_path}")
-
-
-    def build_encoder_block(self, encoder_type, planes, indice_key, kernel_size, dilation):
+    def build_encoder_block(
+            self, 
+            encoder_type, 
+            planes, 
+            indice_key, 
+            kernel_size=None, dilation=None,
+            window_shape=None, group_size=None, shift=False, 
+            operator_cfg=None, 
+            n_layer=0
+        ):
         if encoder_type == "MKSB":
             return SparseMultiKernelBlock(planes=planes, indice_key=indice_key, kernel_size=kernel_size, dilation=dilation)
         elif encoder_type == "SBB":
@@ -750,6 +748,14 @@ class MSUniLayer(nn.Module):
             return SparseBasicBlock(inplanes=planes, planes=planes, norm_fn=norm_fn, indice_key=indice_key)
         elif encoder_type == "DWMKSB":
             return DWSparseMultiKernelBlock(planes=planes, indice_key=indice_key, kernel_size=kernel_size, dilation=dilation)
+        elif encoder_type == "LION":
+            return SparseWindowsLIONBlock(
+                dim=planes,
+                window_shape=window_shape, group_size=group_size, 
+                shift=shift,
+                operator_cfg=operator_cfg, 
+                n_layer=n_layer
+            )
         else:
             raise ValueError(f"Unknown DECODER_TYPE: {encoder_type}")
 
@@ -765,19 +771,10 @@ class MSUniLayer(nn.Module):
             x = enc(x)
             features.append(x)
 
-        for idx, feats in enumerate(features):
-            self.show_features_map(feats,  save_dir=f"./features/local/{self.n_layer}", index=idx)
-
         if self.mixer is not None:
             globals = list(features)
             globals = self.pos_embed(globals)
-            for idx, feats in enumerate(globals):
-                self.show_features_map(feats,  save_dir=f"./features/cpe/{self.n_layer}", index=idx)
-
-            globals = self.mixer(globals, manager=manager)
-
-            for idx, feats in enumerate(globals):
-                self.show_features_map(feats,  save_dir=f"./features/global/{self.n_layer}", index=idx)
+            globals = self.mixer(globals, manager=manager, order=self.order)
 
             new_features = []
             for i, (f_l, f_g) in enumerate(zip(features, globals)):
@@ -786,14 +783,11 @@ class MSUniLayer(nn.Module):
             
             features = new_features
             x = features[-1]
-            for idx, feats in enumerate(features):
-                self.show_features_map(feats, save_dir=f"./features/fusion/{self.n_layer}", index=idx)
 
-        for idx, (dec, up, up_x, unq_inv) in enumerate(zip(self.decoder, self.upsampling, features[:-1][::-1], index[::-1])):
+        for dec, up, up_x, unq_inv in zip(self.decoder, self.upsampling, features[:-1][::-1], index[::-1]):
             x = up(x, up_x, unq_inv)
-            self.show_features_map(x, save_dir=f"./features/up/{self.n_layer}", index=len(self.decoder) - idx - 1)
             x = dec(x)
-            self.show_features_map(x, save_dir=f"./features/deconv/{self.n_layer}", index=len(self.decoder) - idx - 1)
+        
         return x
 
 
@@ -803,7 +797,8 @@ class MSUniBlock(spconv.SparseModule):
                 num_layers=2, num_lvls=3, num_blocks=2,
                 encoder_type="SBB", decoder_type="Sum", mixer=False,
                 encoder_kernel=[[3,3,3], [3,3,3], [3,3,3]], encoder_dilation=[[1,1,1], [3,3,3], [5,5,5]],
-                operator_cfg=None, n_layer=0, 
+                window_shape=[13, 13, 32], group_size=4096, shift=False,
+                orders=["h", "h"], operator_cfg=None, n_layer=0, 
                 with_cp=True):
         super().__init__()
         self.dim = input_channels
@@ -811,6 +806,7 @@ class MSUniBlock(spconv.SparseModule):
         self.num_lvls = num_lvls
         self.num_blocks = num_blocks
 
+        assert num_layers == len(orders)
         self.layers = []
         for idx in range(num_layers):
             self.layers.append(MSUniLayer(
@@ -821,6 +817,8 @@ class MSUniBlock(spconv.SparseModule):
                 mixer=mixer,
                 encoder_kernel=encoder_kernel, encoder_dilation=encoder_dilation,
                 operator_cfg=operator_cfg, 
+                window_shape=window_shape, group_size=group_size, shift=shift,
+                order=orders[idx],
                 n_layer=n_layer + (idx * 2), 
                 with_cp=with_cp)
             )

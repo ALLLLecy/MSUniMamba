@@ -22,7 +22,7 @@ def parse_config():
     parser = argparse.ArgumentParser(description='arg parser')
     parser.add_argument('--cfg_file',
                         type=str,
-                        default="/home/zhanghongfei/MSUniMamba/LION/tools/cfgs/scatter_models/scatter_with_sparse_models_dim128.yaml",
+                        default="/home/zhanghongfei/MSUniMamba/LION/tools/cfgs/msuni_models/scatter_with_msuniblock_one_stride.yaml",
                         help='specify the config for training')
     
     parser.add_argument('--batch_size', type=int, default=None, required=False, help='batch size for training')

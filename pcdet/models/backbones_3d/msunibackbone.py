@@ -4,7 +4,7 @@ from functools import partial
 from ...utils.spconv_utils import replace_feature, spconv
 from .spconv_backbone import post_act_block, SparseBasicBlock
 from ...utils.spconv_utils import replace_feature
-from ..model_utils.msuni_utils import MSUniBlock
+from ..model_utils.msuni_utils import MSUniBlock, reset_global_layer_id
 
 import torch.nn.functional as F
 
@@ -262,6 +262,7 @@ class MSUniBackbone(nn.Module):
     def __init__(self, model_cfg, input_channels, grid_size, class_names, voxel_size, point_cloud_range, **kwargs):
         super().__init__()
 
+        reset_global_layer_id()
         self.sparse_shape = grid_size[::-1] + [1, 0, 0]
         norm_fn = partial(nn.BatchNorm1d, eps=1e-3, momentum=0.01)
         dim = model_cfg.FEATURE_DIM
@@ -273,6 +274,9 @@ class MSUniBackbone(nn.Module):
         decoder_type = model_cfg.DECODER_TYPE
         kernel = model_cfg.get("KERNEL_SIZE", [[3,3,3], [3,3,3], [3,3,3]])
         dilation = model_cfg.get("DILATION", [[1,1,1], [1,1,1], [1,1,1]])
+        window_shape = model_cfg.get("WINDOW_SHAPE", [[16,16,16], [16,16,16]])
+        group_size = model_cfg.get("GROUP_SIZE", [2048, 2048])
+        shift = model_cfg.get("SHIFT", [False, False])
         mixer = model_cfg.MIXER
 
         # [32] => [16]
@@ -290,6 +294,7 @@ class MSUniBackbone(nn.Module):
                 unilayer[0], unilvls[0], uniblocks[0], 
                 encoder_type, decoder_type, mixer,
                 encoder_kernel=kernel, encoder_dilation=dilation,
+                window_shape=window_shape[0], group_size=group_size[0], shift=shift[0],
                 n_layer=0, 
                 orders=model_cfg.ORDERS, operator_cfg=model_cfg.OPERATOR
             ),
@@ -303,6 +308,7 @@ class MSUniBackbone(nn.Module):
                 unilayer[1], unilvls[1], uniblocks[1], 
                 encoder_type, decoder_type, mixer,
                 encoder_kernel=kernel, encoder_dilation=dilation,
+                window_shape=window_shape[1], group_size=group_size[1], shift=shift[1],
                 n_layer=4, 
                 orders=model_cfg.ORDERS, operator_cfg=model_cfg.OPERATOR
             ),

@@ -334,14 +334,14 @@ class Block(nn.Module):
     def forward(self, x):
         if self.post_norm:
             if self.with_cp:
-                x_out = cp.checkpoint(self.mamba, x)
+                x_out = cp.checkpoint(self.mamba, x, use_reentrant=False)
                 x = x + self.drop_path(self.norm(x_out))
             else:
                 x = x + self.drop_path(self.norm(self.mamba(x)))
         else:
             if self.with_cp:
                 x = self.norm(x)
-                x_out = cp.checkpoint(self.mamba, x)
+                x_out = cp.checkpoint(self.mamba, x, use_reentrant=False)
                 x = x + self.drop_path(x_out)
             else:
                 x = x + self.drop_path(self.mamba(self.norm(x)))

@@ -30,8 +30,8 @@ def parse_config():
     parser.add_argument('--pretrained_model', type=str, default=None, help='pretrained_model')
     parser.add_argument('--launcher', choices=['none', 'pytorch', 'slurm'], default='none')
     parser.add_argument('--tcp_port', type=int, default=18888, help='tcp port for distrbuted training')
-    parser.add_argument('--sync_bn', action='store_true', default=False, help='whether to use sync bn')
-    parser.add_argument('--fix_random_seed', action='store_true', default=False, help='')
+    parser.add_argument('--sync_bn', action='store_true', default=True, help='whether to use sync bn')
+    parser.add_argument('--fix_random_seed', action='store_true', default=True, help='')
     parser.add_argument('--ckpt_save_interval', type=int, default=1, help='number of training epochs')
     parser.add_argument('--local-rank', type=int, default=0, help='local rank for distributed training')
     parser.add_argument('--local_rank', type=int, default=0, help='local rank for distributed training')
@@ -52,6 +52,7 @@ def parse_config():
     
 
     parser.add_argument('--fp16', action='store_true', default=False, help='trigger mixed precision')
+    parser.add_argument('--output_dir', type=str, default='output')
 
     args = parser.parse_args()
 
@@ -61,7 +62,7 @@ def parse_config():
 
     if args.set_cfgs is not None:
         cfg_from_list(args.set_cfgs, cfg)
-
+    cfg.OUTPUT_DIR = Path(args.output_dir).resolve()
     return args, cfg
 
 
@@ -87,7 +88,7 @@ def main():
     if args.fix_random_seed:
         common_utils.set_random_seed(666 + cfg.LOCAL_RANK)
 
-    output_dir = cfg.ROOT_DIR / 'output' / cfg.EXP_GROUP_PATH / cfg.TAG / args.extra_tag
+    output_dir = cfg.OUTPUT_DIR / args.extra_tag
     ckpt_dir = output_dir / 'ckpt'
     output_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir.mkdir(parents=True, exist_ok=True)

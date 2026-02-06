@@ -73,23 +73,26 @@ MODEL:
         FEATURE_DIM: 128
         NUM_LEVELS: [3, 3]
         NUM_LAYERS: [2, 2]
-        NUM_BLOCKS: [2, 2]                        # Encoder blocks
+        NUM_BLOCKS: [2, 2]                            # Encoder blocks
+        WINDOW_SHAPE: [[13, 13, 16], [13, 13, 8]]     # 2 stages
+        GROUP_SIZE: [4096, 2048]                      # 2 stages
+        SHIFT: [False, True]                          # Whether to use
         TEMPLATE_PATH: ["../data/curves/curve_template_3d_hilbert_rank_9_8_7_flip.pth", "../data/curves/curve_template_3d_hilbert_rank_9_8_7_flip.pth"]
 
 
-        ENCODER_TYPE: "MKSB"                      # SBB, MKSB, DWMKSB
-        KERNEL_SIZE: [[3,3,3], [3,3,3], [3,3,3]]  # Only support 3 layers
+        ENCODER_TYPE: "DWMKSB"                        # SBB, MKSB, DWMKSB LION
+        KERNEL_SIZE: [[3,3,3], [3,3,3], [3,3,3]]      # Only support 3 layers
         DILATION: [[1,1,1], [3,3,3], [5,5,5]]     
 
-        DECODER_TYPE: "Sum"                       # Sum, Conv, WSum
+        DECODER_TYPE: "Sum"                           # Sum, Conv, WSum
         MIXER: True
 
-        ORDERS: ["h", "h"]                        # hilbert and z order
+        ORDERS: ["h", "h"]                            # hilbert and z order
         OPERATOR:
-          WITH_SEP: False
+          WITH_SEP: True
           ALTERNATING: True
-          SEP_NUM: 1
-          BLOCK_NUM: 2                            # Only support 2 blocks
+          SEP_NUM: 2
+          BLOCK_NUM: 2                                # Only support 2 blocks
 
           D_STATE: 16
           D_CONV: 4
